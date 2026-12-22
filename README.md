@@ -13,24 +13,24 @@ It lets Windows mount Linux `ext4` partitions located on the **same physical dis
 ## Quick Start (Windows)
 
 1. Install **[WinFsp](https://winfsp.dev/rel/)** (Core component; Developer component also needed if building from source).
-2. Open an **Administrator** PowerShell and list Linux partitions (including those on `Disk 0`):
+2. Open **PowerShell as Administrator** (or prefix commands with `sudo`) in the folder containing `winet4-x64.exe`:
    ```powershell
-   .\winet4.exe list
+   # 1. Find your Linux ext4 partition (e.g. disk0p1 or disk1p4)
+   .\winet4-x64.exe list
+
+   # 2. Mount it read-only as L: (auto-registers WinFsp.Launcher so it shows up in File Explorer)
+   .\winet4-x64.exe start disk0p1 L:
    ```
-3. **Recommended (visible in normal File Explorer):** Register once with `WinFsp.Launcher` and mount:
+   Check status or unmount when done:
    ```powershell
-   .\winet4.exe install-service
-   & "C:\Program Files (x86)\WinFsp\bin\launchctl-x64.exe" start winet4 linux disk0p4 L:
+   .\winet4-x64.exe status
+   .\winet4-x64.exe stop
    ```
-   To unmount:
+3. **Quick foreground mount (Ctrl+C to unmount):**
    ```powershell
-   & "C:\Program Files (x86)\WinFsp\bin\launchctl-x64.exe" stop winet4 linux
-   ```
-4. **Quick one-off mount (foreground, Ctrl+C to unmount):**
-   ```powershell
-   .\winet4.exe mount disk0p4 L:
-   # Or mount into an empty folder (visible in Explorer even without the service):
-   .\winet4.exe mount disk0p4 C:\mnt\linux
+   .\winet4-x64.exe mount disk0p1 L:
+   # Or mount into an empty folder:
+   .\winet4-x64.exe mount disk0p1 C:\mnt\linux
    ```
 
 ## Building & Testing

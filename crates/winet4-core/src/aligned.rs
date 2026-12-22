@@ -38,6 +38,8 @@ pub struct FileBlockSource {
     file: File,
     len: u64,
     sector_size: u64,
+    #[cfg(windows)]
+    io_lock: Mutex<()>,
 }
 
 impl FileBlockSource {
@@ -49,6 +51,8 @@ impl FileBlockSource {
             file,
             len,
             sector_size: normalize_sector_size(sector_size),
+            #[cfg(windows)]
+            io_lock: Mutex::new(()),
         })
     }
 
@@ -58,6 +62,8 @@ impl FileBlockSource {
             file,
             len,
             sector_size: normalize_sector_size(sector_size),
+            #[cfg(windows)]
+            io_lock: Mutex::new(()),
         }
     }
 }
@@ -69,6 +75,8 @@ impl BlockSource for FileBlockSource {
         }
         let max_len = (self.len - offset).min(buf.len() as u64) as usize;
         let slice = &mut buf[..max_len];
+        #[cfg(windows)]
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         read_exact_or_eof_file(&self.file, offset, slice)
     }
 

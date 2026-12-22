@@ -104,20 +104,17 @@ jobs:
           ### Quick Start (Windows 10 / 11)
           1. Install **[WinFsp](https://winfsp.dev/rel/)** (Core component is enough).
           2. Download `winet4-x64.exe` (or `winet4-windows-x64.zip`) below.
-          3. Open **PowerShell as Administrator** in that folder:
+          3. Open **PowerShell as Administrator** (or prefix commands with `sudo`) in that folder:
           ```powershell
-          # Find your Linux partition (e.g. disk0p4)
+          # Find your Linux partition (e.g. disk0p1 or disk1p4)
           .\\winet4-x64.exe list
 
-          # Register once so the drive appears in normal File Explorer
-          .\\winet4-x64.exe install-service
-
-          # Mount it read-only as L: (replace disk0p4 with the ID from list)
-          & "C:\\Program Files (x86)\\WinFsp\\bin\\launchctl-x64.exe" start winet4 linux disk0p4 L:
+          # Mount it read-only as L: (visible in normal File Explorer)
+          .\\winet4-x64.exe start disk0p1 L:
           ```
           4. Unmount when done:
           ```powershell
-          & "C:\\Program Files (x86)\\WinFsp\\bin\\launchctl-x64.exe" stop winet4 linux
+          .\\winet4-x64.exe stop
           ```
 
           > **Note:** Unsigned user-mode `.exe` may trigger a Windows SmartScreen "More info -> Run anyway" prompt on first run. Checksums are in `SHA256SUMS.txt`.

@@ -282,3 +282,78 @@ fn linux_oracle_ext2_and_ext3_and_corrupt_rejection() {
     let err = Ext4Volume::open(garbage, MountOptions::default());
     assert!(matches!(err, Err(Ext4FsError::Corrupt(_))));
 }
+
+#[test]
+fn linux_oracle_multithreaded_concurrency_stress() {
+    let tmp = TempDir::new().unwrap();
+    let tree = tmp.path().join("tree");
+    fs::create_dir_all(&tree).unwrap();
+    let expected = populate_fixture_tree(&tree);
+    let big_expected = expected
+        .iter()
+        .find(|(p, _)| p == "/big_binary.dat")
+        .unwrap()
+        .1
+        .clone();
+    let big_sha = sha256(&big_expected);
+
+    let img = tmp.path().join("concurrent_ext4.img");
+    create_ext_image(&img, 32, "ext4", "STRESS_EXT4", &tree);
+
+    let src = Arc::new(FileBlockSource::open(&img, 512).unwrap());
+    let vol = Arc::new(Ext4Volume::open(src, MountOptions::default()).unwrap());
+
+    // Simulate WinFsp's multi-threaded dispatcher pool: 12 threads issuing simultaneous
+    // directory enumerations, case-insensitive lookups, metadata probes, and file reads.
+    let mut handles = Vec::new();
+    for tid in 0..12usize {
+        let v = Arc::clone(&vol);
+        let expected_sha = big_sha.clone();
+        let big_len = big_expected.len();
+        handles.push(std::thread::spawn(move || {
+            for iter in 0..40usize {
+                match (tid + iter) % 5 {
+                    0 => {
+                        let root = v.read_dir("/").unwrap();
+                        assert!(root.len() >= 6);
+                    }
+                    1 => {
+                        let many = v.read_dir(r"\many_files").unwrap();
+                        assert_eq!(many.len(), 250);
+                    }
+                    2 => {
+                        let m = v.metadata(r"\projects\deepdir\readme.md").unwrap();
+                        assert_eq!(m.canonical_path, "/Projects/DeepDir/ReadMe.MD");
+                        let mut buf = vec![0u8; 64];
+                        let n = v.read_file_at_exact(&m.canonical_path, 0, &mut buf).unwrap();
+                        assert_eq!(&buf[..n], b"Mixed case content 12345");
+                    }
+                    3 => {
+                        let idx = (tid * 17 + iter) % 250;
+                        let path = format!("/many_files/file_{:04}.txt", idx);
+                        let mut buf = vec![0u8; 64];
+                        let n = v.read_file_at(&path, 0, &mut buf).unwrap();
+                        assert_eq!(&buf[..n], format!("entry number {}", idx).as_bytes());
+                    }
+                    _ => {
+                        let mut got = vec![0u8; big_len];
+                        let mut off = 0u64;
+                        while (off as usize) < big_len {
+                            let end = ((off as usize) + 65536).min(big_len);
+                            let n = v
+                                .read_file_at("/big_binary.dat", off, &mut got[off as usize..end])
+                                .unwrap();
+                            assert!(n > 0);
+                            off += n as u64;
+                        }
+                        assert_eq!(sha256(&got), expected_sha);
+                    }
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("worker thread panicked under concurrent access");
+    }
+}

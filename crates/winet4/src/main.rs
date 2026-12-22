@@ -77,6 +77,25 @@ enum Commands {
         #[arg(long)]
         debug: bool,
     },
+    /// Mount in background via WinFsp.Launcher (LocalSystem — visible in normal File Explorer)
+    Start {
+        /// Source: auto, disk0p1, UUID=..., LABEL=..., \\?\GLOBALROOT\..., or image file
+        source: String,
+        /// Drive letter (e.g. L:), 'auto' for next free letter, or empty folder path
+        #[arg(default_value = "auto")]
+        mountpoint: String,
+        /// Instance name for stopping later with `winet4 stop <name>`
+        #[arg(long, default_value = "linux")]
+        name: String,
+    },
+    /// Unmount a background WinFsp.Launcher mount started with `winet4 start`
+    Stop {
+        /// Instance name to stop (defaults to 'linux')
+        #[arg(default_value = "linux")]
+        name: String,
+    },
+    /// Show active background winet4 mounts managed by WinFsp.Launcher
+    Status,
     /// Register winet4 with WinFsp.Launcher so mounts run as LocalSystem and appear in File Explorer
     InstallService,
     /// Unregister winet4 from WinFsp.Launcher
@@ -329,14 +348,66 @@ fn main() -> Result<()> {
                 bail!("The 'mount' subcommand uses WinFsp and runs on Windows only. Use 'list', 'info', 'ls', or 'cat' on Linux.");
             }
         }
+        Commands::Start {
+            source,
+            mountpoint,
+            name,
+        } => {
+            #[cfg(windows)]
+            {
+                let mp = winfsp_host::start_via_launcher(&name, &source, &mountpoint)?;
+                println!(
+                    "Mounted '{}' read-only at {} (instance '{}').",
+                    source, mp, name
+                );
+                println!("Unmount later with: winet4 stop {}", name);
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (source, mountpoint, name);
+                bail!("start is only supported on Windows.");
+            }
+        }
+        Commands::Stop { name } => {
+            #[cfg(windows)]
+            {
+                winfsp_host::stop_via_launcher(&name)?;
+                println!("Stopped mount instance '{}'.", name);
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = name;
+                bail!("stop is only supported on Windows.");
+            }
+        }
+        Commands::Status => {
+            #[cfg(windows)]
+            {
+                let active = winfsp_host::list_via_launcher()?;
+                if active.is_empty() {
+                    println!("No active winet4 background mounts.");
+                } else {
+                    for inst in active {
+                        println!("winet4  {}", inst);
+                    }
+                }
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            {
+                bail!("status is only supported on Windows.");
+            }
+        }
         Commands::InstallService => {
             #[cfg(windows)]
             {
                 let exe = std::env::current_exe()?;
                 winfsp_host::install_winfsp_service(&exe)?;
                 println!("Registered winet4 with WinFsp.Launcher ({}).", exe.display());
-                println!("Mount with Explorer visibility via:");
-                println!(r#"  "C:\Program Files (x86)\WinFsp\bin\launchctl-x64.exe" start winet4 <name> auto L:"#);
+                println!("Mount with Explorer visibility (run as Administrator / sudo):");
+                println!("  .\\winet4.exe start <disk0pN|auto> L:");
                 Ok(())
             }
             #[cfg(not(windows))]

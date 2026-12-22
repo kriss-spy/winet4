@@ -1,7 +1,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ext4_view::{Ext4, Ext4Error, FileType, Metadata, Path as Ext4Path, PathBuf as Ext4PathBuf, Timestamp};
 use thiserror::Error;
@@ -120,12 +120,31 @@ impl Default for MountOptions {
     }
 }
 
+/// Private wrapper making `ext4_view::Ext4` (`Rc<Ext4Inner>`, `!Send + !Sync`) safe to move
+/// across threads when exclusively guarded by a [`Mutex`].
+///
+/// # Safety
+/// - The inner `Ext4` is constructed uniquely inside [`Ext4Volume::open`] with a `Send + Sync`
+///   [`AlignedBlockReader`] and is never cloned out of the mutex.
+/// - Every `ext4-view` handle (`File`, `ReadDir`, `DirEntry`) created from `&Ext4` is dropped
+///   strictly before the `MutexGuard` is released, so no two threads ever access the internal
+///   `Rc` refcount or `RefCell` caches concurrently.
+struct SendExt4(Ext4);
+
+unsafe impl Send for SendExt4 {}
+
 /// Thread-safe, strictly read-only ext2/ext3/ext4 volume backed by `ext4-view`.
 pub struct Ext4Volume {
-    ext4: Ext4,
+    ext4: Mutex<SendExt4>,
     superblock: Ext4SuperblockInfo,
     options: MountOptions,
 }
+
+// Compile-time guarantee that Ext4Volume is genuinely Send + Sync.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Ext4Volume>();
+};
 
 impl Ext4Volume {
     /// Open an ext2/ext3/ext4 volume strictly read-only from any [`BlockSource`].
@@ -142,7 +161,7 @@ impl Ext4Volume {
 
         let ext4 = Ext4::load(Box::new(reader)).map_err(map_ext4_err_generic)?;
         Ok(Self {
-            ext4,
+            ext4: Mutex::new(SendExt4(ext4)),
             superblock: sb,
             options,
         })
@@ -171,162 +190,31 @@ impl Ext4Volume {
 
     /// Resolve a Windows-style or POSIX-style path to the exact on-disk POSIX path.
     pub fn resolve_path(&self, win_or_posix_path: &str) -> Result<String, Ext4FsError> {
-        let normalized = normalize_input_path(win_or_posix_path)?;
-        if normalized == "/" {
-            return Ok(normalized);
-        }
-
-        // Fast path: exact match (using symlink_metadata so dangling symlinks still resolve).
-        if let Ok(p) = Ext4Path::try_from(normalized.as_str()) {
-            if self.ext4.symlink_metadata(p).is_ok() {
-                return Ok(normalized);
-            }
-        }
-
-        if !self.options.case_insensitive {
-            return Err(Ext4FsError::NotFound(normalized));
-        }
-
-        // Component-by-component case-insensitive fallback.
-        let mut current = String::from("/");
-        for comp in normalized.trim_start_matches('/').split('/') {
-            if comp.is_empty() {
-                continue;
-            }
-            let direct = join_posix(&current, comp);
-            if let Ok(p) = Ext4Path::try_from(direct.as_str()) {
-                if self.ext4.symlink_metadata(p).is_ok() {
-                    current = direct;
-                    continue;
-                }
-            }
-
-            let target_lower = comp.to_lowercase();
-            let dir_path = Ext4Path::try_from(current.as_str())
-                .map_err(|_| Ext4FsError::InvalidPath(current.clone()))?;
-            let entries = self
-                .ext4
-                .read_dir(dir_path)
-                .map_err(|e| map_ext4_err(e, &current))?;
-
-            let mut matched: Option<String> = None;
-            for entry_res in entries {
-                let entry = match entry_res {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                if let Ok(name_str) = entry.file_name().as_str() {
-                    if name_str == "." || name_str == ".." {
-                        continue;
-                    }
-                    if name_str.to_lowercase() == target_lower {
-                        matched = Some(name_str.to_string());
-                        break;
-                    }
-                }
-            }
-
-            match matched {
-                Some(real_name) => current = join_posix(&current, &real_name),
-                None => return Err(Ext4FsError::NotFound(normalized)),
-            }
-        }
-
-        Ok(current)
+        let guard = self.ext4.lock().unwrap_or_else(|e| e.into_inner());
+        resolve_path_locked(&guard.0, self.options, win_or_posix_path)
     }
 
     /// Fetch metadata for a path, resolving symlinks when possible and degrading gracefully
     /// to symlink metadata for dangling symlinks.
     pub fn metadata(&self, win_or_posix_path: &str) -> Result<FileMetadata, Ext4FsError> {
-        let resolved = self.resolve_path(win_or_posix_path)?;
-        self.metadata_exact(&resolved)
-    }
-
-    fn metadata_exact(&self, posix_path: &str) -> Result<FileMetadata, Ext4FsError> {
-        let p = Ext4Path::try_from(posix_path)
-            .map_err(|_| Ext4FsError::InvalidPath(posix_path.to_string()))?;
-
-        let sym_meta = self
-            .ext4
-            .symlink_metadata(p)
-            .map_err(|e| map_ext4_err(e, posix_path))?;
-
-        let (effective_meta, is_symlink) = if sym_meta.is_symlink() {
-            // Follow symlink if target is reachable inside the volume; otherwise expose
-            // the symlink itself so directory listings never break on dangling links.
-            match self.ext4.metadata(p) {
-                Ok(target_meta) => (target_meta, true),
-                Err(_) => (sym_meta, true),
-            }
-        } else {
-            (sym_meta, false)
-        };
-
-        Ok(self.build_file_metadata(posix_path, &effective_meta, is_symlink))
-    }
-
-    fn build_file_metadata(
-        &self,
-        posix_path: &str,
-        meta: &Metadata,
-        is_symlink: bool,
-    ) -> FileMetadata {
-        let kind = match meta.file_type() {
-            FileType::Directory => FileKind::Directory,
-            FileType::Regular => FileKind::Regular,
-            FileType::Symlink => FileKind::Symlink,
-            _ => FileKind::Other,
-        };
-
-        let file_name = posix_path.rsplit('/').next().unwrap_or("");
-        let is_dotfile = file_name.starts_with('.') && file_name != "." && file_name != "..";
-        let attrs = FileAttributes::from_kind(kind, is_dotfile, self.options.hide_dotfiles).raw;
-
-        let size = if kind == FileKind::Directory {
-            0
-        } else {
-            meta.len()
-        };
-        let bs = self.superblock.block_size.max(512);
-        let allocation_size = if size == 0 { 0 } else { size.div_ceil(bs) * bs };
-
-        let last_access_time = timestamp_to_filetime(meta.accessed());
-        let last_write_time = timestamp_to_filetime(meta.modified());
-        let creation_time = meta
-            .created()
-            .map(timestamp_to_filetime)
-            .unwrap_or(last_write_time);
-
-        FileMetadata {
-            canonical_path: posix_path.to_string(),
-            kind,
-            size,
-            allocation_size,
-            attributes: attrs,
-            mode: meta.mode(),
-            uid: meta.uid(),
-            gid: meta.gid(),
-            creation_time,
-            last_access_time,
-            last_write_time,
-            change_time: last_write_time,
-            index_number: stable_index_number(posix_path),
-            is_symlink,
-        }
+        let guard = self.ext4.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved = resolve_path_locked(&guard.0, self.options, win_or_posix_path)?;
+        metadata_exact_locked(&guard.0, &self.superblock, self.options, &resolved)
     }
 
     /// List entries inside a directory (excluding `.` and `..`; caller adds those if needed).
     pub fn read_dir(&self, win_or_posix_path: &str) -> Result<Vec<DirEntryInfo>, Ext4FsError> {
-        let resolved = self.resolve_path(win_or_posix_path)?;
-        let meta = self.metadata_exact(&resolved)?;
+        let guard = self.ext4.lock().unwrap_or_else(|e| e.into_inner());
+        let ext4 = &guard.0;
+        let resolved = resolve_path_locked(ext4, self.options, win_or_posix_path)?;
+        let meta = metadata_exact_locked(ext4, &self.superblock, self.options, &resolved)?;
         if meta.kind != FileKind::Directory {
             return Err(Ext4FsError::NotADirectory(resolved));
         }
 
         let dir_path = Ext4Path::try_from(resolved.as_str())
             .map_err(|_| Ext4FsError::InvalidPath(resolved.clone()))?;
-        let iter = self
-            .ext4
+        let iter = ext4
             .read_dir(dir_path)
             .map_err(|e| map_ext4_err(e, &resolved))?;
 
@@ -341,15 +229,12 @@ impl Ext4Volume {
                 _ => continue,
             };
             let child_posix = join_posix(&resolved, &name);
-            let child_meta = match self.metadata_exact(&child_posix) {
+            let child_meta = match metadata_exact_locked(ext4, &self.superblock, self.options, &child_posix) {
                 Ok(m) => m,
-                Err(_) => {
-                    // Fallback to entry.metadata() if symlink resolution failed strangely.
-                    match entry.metadata() {
-                        Ok(raw) => self.build_file_metadata(&child_posix, &raw, raw.is_symlink()),
-                        Err(_) => continue,
-                    }
-                }
+                Err(_) => match entry.metadata() {
+                    Ok(raw) => build_file_metadata(&self.superblock, self.options, &child_posix, &raw, raw.is_symlink()),
+                    Err(_) => continue,
+                },
             };
             results.push(DirEntryInfo {
                 name,
@@ -367,8 +252,9 @@ impl Ext4Volume {
         offset: u64,
         dst: &mut [u8],
     ) -> Result<usize, Ext4FsError> {
-        let resolved = self.resolve_path(win_or_posix_path)?;
-        self.read_file_at_exact(&resolved, offset, dst)
+        let guard = self.ext4.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved = resolve_path_locked(&guard.0, self.options, win_or_posix_path)?;
+        read_file_at_exact_locked(&guard.0, &resolved, offset, dst)
     }
 
     /// Read bytes from an already-resolved canonical POSIX path at `offset`.
@@ -378,53 +264,207 @@ impl Ext4Volume {
         offset: u64,
         dst: &mut [u8],
     ) -> Result<usize, Ext4FsError> {
-        if dst.is_empty() {
-            return Ok(0);
-        }
-        let p = Ext4Path::try_from(canonical_posix_path)
-            .map_err(|_| Ext4FsError::InvalidPath(canonical_posix_path.to_string()))?;
-
-        let mut file = self
-            .ext4
-            .open(p)
-            .map_err(|e| map_ext4_err(e, canonical_posix_path))?;
-
-        let file_len = file.metadata().len();
-        if offset >= file_len {
-            return Ok(0);
-        }
-        let max_to_read = (file_len - offset).min(dst.len() as u64) as usize;
-        if max_to_read == 0 {
-            return Ok(0);
-        }
-
-        file.seek_to(offset)
-            .map_err(|e| map_ext4_err(e, canonical_posix_path))?;
-
-        let mut total = 0usize;
-        while total < max_to_read {
-            let n = file
-                .read_bytes(&mut dst[total..max_to_read])
-                .map_err(|e| map_ext4_err(e, canonical_posix_path))?;
-            if n == 0 {
-                break;
-            }
-            total += n;
-        }
-        Ok(total)
+        let guard = self.ext4.lock().unwrap_or_else(|e| e.into_inner());
+        read_file_at_exact_locked(&guard.0, canonical_posix_path, offset, dst)
     }
 
     /// Read the symlink target string if `path` is a symlink.
     pub fn read_link(&self, win_or_posix_path: &str) -> Result<String, Ext4FsError> {
-        let resolved = self.resolve_path(win_or_posix_path)?;
+        let guard = self.ext4.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved = resolve_path_locked(&guard.0, self.options, win_or_posix_path)?;
         let p = Ext4Path::try_from(resolved.as_str())
             .map_err(|_| Ext4FsError::InvalidPath(resolved.clone()))?;
-        let target: Ext4PathBuf = self
-            .ext4
+        let target: Ext4PathBuf = guard
+            .0
             .read_link(p)
             .map_err(|e| map_ext4_err(e, &resolved))?;
         Ok(target.display().to_string())
     }
+}
+
+fn resolve_path_locked(
+    ext4: &Ext4,
+    options: MountOptions,
+    win_or_posix_path: &str,
+) -> Result<String, Ext4FsError> {
+    let normalized = normalize_input_path(win_or_posix_path)?;
+    if normalized == "/" {
+        return Ok(normalized);
+    }
+
+    // Fast path: exact match (using symlink_metadata so dangling symlinks still resolve).
+    if let Ok(p) = Ext4Path::try_from(normalized.as_str()) {
+        if ext4.symlink_metadata(p).is_ok() {
+            return Ok(normalized);
+        }
+    }
+
+    if !options.case_insensitive {
+        return Err(Ext4FsError::NotFound(normalized));
+    }
+
+    // Component-by-component case-insensitive fallback.
+    let mut current = String::from("/");
+    for comp in normalized.trim_start_matches('/').split('/') {
+        if comp.is_empty() {
+            continue;
+        }
+        let direct = join_posix(&current, comp);
+        if let Ok(p) = Ext4Path::try_from(direct.as_str()) {
+            if ext4.symlink_metadata(p).is_ok() {
+                current = direct;
+                continue;
+            }
+        }
+
+        let target_lower = comp.to_lowercase();
+        let dir_path = Ext4Path::try_from(current.as_str())
+            .map_err(|_| Ext4FsError::InvalidPath(current.clone()))?;
+        let entries = ext4
+            .read_dir(dir_path)
+            .map_err(|e| map_ext4_err(e, &current))?;
+
+        let mut matched: Option<String> = None;
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            if let Ok(name_str) = entry.file_name().as_str() {
+                if name_str == "." || name_str == ".." {
+                    continue;
+                }
+                if name_str.to_lowercase() == target_lower {
+                    matched = Some(name_str.to_string());
+                    break;
+                }
+            }
+        }
+
+        match matched {
+            Some(real_name) => current = join_posix(&current, &real_name),
+            None => return Err(Ext4FsError::NotFound(normalized)),
+        }
+    }
+
+    Ok(current)
+}
+
+fn metadata_exact_locked(
+    ext4: &Ext4,
+    superblock: &Ext4SuperblockInfo,
+    options: MountOptions,
+    posix_path: &str,
+) -> Result<FileMetadata, Ext4FsError> {
+    let p = Ext4Path::try_from(posix_path)
+        .map_err(|_| Ext4FsError::InvalidPath(posix_path.to_string()))?;
+
+    let sym_meta = ext4
+        .symlink_metadata(p)
+        .map_err(|e| map_ext4_err(e, posix_path))?;
+
+    let (effective_meta, is_symlink) = if sym_meta.is_symlink() {
+        match ext4.metadata(p) {
+            Ok(target_meta) => (target_meta, true),
+            Err(_) => (sym_meta, true),
+        }
+    } else {
+        (sym_meta, false)
+    };
+
+    Ok(build_file_metadata(superblock, options, posix_path, &effective_meta, is_symlink))
+}
+
+fn build_file_metadata(
+    superblock: &Ext4SuperblockInfo,
+    options: MountOptions,
+    posix_path: &str,
+    meta: &Metadata,
+    is_symlink: bool,
+) -> FileMetadata {
+    let kind = match meta.file_type() {
+        FileType::Directory => FileKind::Directory,
+        FileType::Regular => FileKind::Regular,
+        FileType::Symlink => FileKind::Symlink,
+        _ => FileKind::Other,
+    };
+
+    let file_name = posix_path.rsplit('/').next().unwrap_or("");
+    let is_dotfile = file_name.starts_with('.') && file_name != "." && file_name != "..";
+    let attrs = FileAttributes::from_kind(kind, is_dotfile, options.hide_dotfiles).raw;
+
+    let size = if kind == FileKind::Directory {
+        0
+    } else {
+        meta.len()
+    };
+    let bs = superblock.block_size.max(512);
+    let allocation_size = if size == 0 { 0 } else { size.div_ceil(bs) * bs };
+
+    let last_access_time = timestamp_to_filetime(meta.accessed());
+    let last_write_time = timestamp_to_filetime(meta.modified());
+    let creation_time = meta
+        .created()
+        .map(timestamp_to_filetime)
+        .unwrap_or(last_write_time);
+
+    FileMetadata {
+        canonical_path: posix_path.to_string(),
+        kind,
+        size,
+        allocation_size,
+        attributes: attrs,
+        mode: meta.mode(),
+        uid: meta.uid(),
+        gid: meta.gid(),
+        creation_time,
+        last_access_time,
+        last_write_time,
+        change_time: last_write_time,
+        index_number: stable_index_number(posix_path),
+        is_symlink,
+    }
+}
+
+fn read_file_at_exact_locked(
+    ext4: &Ext4,
+    canonical_posix_path: &str,
+    offset: u64,
+    dst: &mut [u8],
+) -> Result<usize, Ext4FsError> {
+    if dst.is_empty() {
+        return Ok(0);
+    }
+    let p = Ext4Path::try_from(canonical_posix_path)
+        .map_err(|_| Ext4FsError::InvalidPath(canonical_posix_path.to_string()))?;
+
+    let mut file = ext4
+        .open(p)
+        .map_err(|e| map_ext4_err(e, canonical_posix_path))?;
+
+    let file_len = file.metadata().len();
+    if offset >= file_len {
+        return Ok(0);
+    }
+    let max_to_read = (file_len - offset).min(dst.len() as u64) as usize;
+    if max_to_read == 0 {
+        return Ok(0);
+    }
+
+    file.seek_to(offset)
+        .map_err(|e| map_ext4_err(e, canonical_posix_path))?;
+
+    let mut total = 0usize;
+    while total < max_to_read {
+        let n = file
+            .read_bytes(&mut dst[total..max_to_read])
+            .map_err(|e| map_ext4_err(e, canonical_posix_path))?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
 }
 
 /// Normalize Windows (`\a\b\`) or POSIX (`/a/b/`) paths into canonical POSIX form (`/a/b`).

@@ -132,6 +132,12 @@ struct FsContext {
     volume: Arc<Ext4Volume>,
 }
 
+// Compile-time guarantee: FsContext is shared across WinFsp's multi-threaded dispatcher pool.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<FsContext>();
+};
+
 struct OpenHandle {
     canonical_path: String,
     meta: FileMetadata,
@@ -633,4 +639,122 @@ pub fn uninstall_winfsp_service() -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn find_launchctl() -> Result<std::path::PathBuf> {
+    let candidates = [
+        std::env::var_os("WINFSP_DIR")
+            .map(std::path::PathBuf::from)
+            .map(|p| p.join("bin").join("launchctl-x64.exe")),
+        Some(std::path::PathBuf::from(
+            r"C:\Program Files (x86)\WinFsp\bin\launchctl-x64.exe",
+        )),
+        Some(std::path::PathBuf::from(
+            r"C:\Program Files\WinFsp\bin\launchctl-x64.exe",
+        )),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "WinFsp launchctl-x64.exe not found. Install WinFsp from https://winfsp.dev/rel/"
+            )
+        })
+}
+
+/// Register the current executable with `WinFsp.Launcher` and start a background LocalSystem mount
+/// (visible in normal, non-elevated Windows File Explorer).
+pub fn start_via_launcher(name: &str, source: &str, mountpoint: &str) -> Result<String> {
+    let exe = std::env::current_exe()?;
+    install_winfsp_service(&exe)?;
+    let launchctl = find_launchctl()?;
+
+    let mp = if mountpoint.eq_ignore_ascii_case("auto") {
+        find_free_drive_letter()?
+    } else {
+        mountpoint.to_string()
+    };
+
+    let output = std::process::Command::new(&launchctl)
+        .args(["start", "winet4", name, source, &mp])
+        .output()
+        .with_context(|| format!("Failed to execute {}", launchctl.display()))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() || stdout.starts_with("KO") {
+        bail!(
+            "WinFsp.Launcher failed to start mount '{}' ({} -> {}): {} {}\n\
+             Ensure you are running as Administrator (e.g. `sudo .\\winet4-x64.exe start {} {}`).",
+            name,
+            source,
+            mp,
+            stdout,
+            stderr,
+            source,
+            mp
+        );
+    }
+
+    // Wait up to 5 seconds for the mounted drive/folder to become visible.
+    let probe = if mp.ends_with(':') {
+        format!(r"{}\", mp)
+    } else {
+        mp.clone()
+    };
+    for _ in 0..25 {
+        if Path::new(&probe).exists() {
+            return Ok(mp);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    bail!(
+        "WinFsp.Launcher started '{}' but '{}' did not become reachable within 5s. \
+         Check Windows Event Viewer (Application log, source WinFsp) or test with `winet4 mount {} {} --debug`.",
+        name,
+        mp,
+        source,
+        mp
+    )
+}
+
+/// Stop a running `WinFsp.Launcher` mount instance.
+pub fn stop_via_launcher(name: &str) -> Result<()> {
+    let launchctl = find_launchctl()?;
+    let output = std::process::Command::new(&launchctl)
+        .args(["stop", "winet4", name])
+        .output()
+        .with_context(|| format!("Failed to execute {}", launchctl.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() || stdout.starts_with("KO") {
+        bail!(
+            "WinFsp.Launcher failed to stop '{}': {} {}",
+            name,
+            stdout,
+            stderr
+        );
+    }
+    Ok(())
+}
+
+/// List active `winet4` instances managed by `WinFsp.Launcher`.
+pub fn list_via_launcher() -> Result<Vec<String>> {
+    let launchctl = find_launchctl()?;
+    let output = std::process::Command::new(&launchctl)
+        .arg("list")
+        .output()
+        .with_context(|| format!("Failed to execute {}", launchctl.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut active = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("winet4 ") {
+            active.push(rest.trim().to_string());
+        }
+    }
+    Ok(active)
 }
