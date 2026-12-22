@@ -1,0 +1,30 @@
+[package]
+name = "winet4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read-only native Windows ext2/ext3/ext4 filesystem driver via WinFsp"
+
+[[bin]]
+name = "winet4"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+winet4-core = { path = "../winet4-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Registry",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+cc = "1"

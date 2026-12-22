@@ -1,0 +1,16 @@
+[package]
+name = "winet4-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform read-only ext2/ext3/ext4 partition discovery and filesystem engine"
+
+[dependencies]
+crc32fast.workspace = true
+ext4-view.workspace = true
+lru.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+sha2 = "0.10"

@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/winet4-core",
+    "crates/winet4",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+crc32fast = "1"
+ext4-view = "1.0.0"
+lru = "0.12"
+thiserror = "2"
