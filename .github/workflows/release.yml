@@ -117,7 +117,11 @@ jobs:
           .\\winet4-x64.exe stop
           ```
 
-          > **Note:** Unsigned user-mode `.exe` may trigger a Windows SmartScreen "More info -> Run anyway" prompt on first run. Checksums are in `SHA256SUMS.txt`.
+          ### Limitations (Beta)
+          - **Read-only only** (writes/deletes rejected by design to protect dual-boot partitions).
+          - **Plain ext2/ext3/ext4 only** (no LUKS, LVM, `fscrypt`, `inline_data`, or `casefold`; dirty journals are not replayed in memory).
+          - **Not persistent across reboots** (re-run `start` after rebooting).
+          - **Unsigned `.exe`:** May show a Windows SmartScreen "More info -> Run anyway" prompt on first run. Checksums are in `SHA256SUMS.txt`.
           """
           import textwrap, pathlib
           pathlib.Path("release-notes.md").write_text(textwrap.dedent(notes), encoding="utf-8")

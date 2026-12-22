@@ -48,5 +48,11 @@ cargo build --release --bin winet4
 ### Azure Cloud VM Lifecycle
 See [scripts/azure-lab.sh](scripts/azure-lab.sh) for starting, snapshotting, recovering, deallocating, and cleaning up the cloud Windows test VM.
 
+## Current Limitations (Beta)
+- **Read-only by design:** Writes, deletes, and renames are intentionally rejected to keep dual-boot Linux partitions safe.
+- **Plain ext2/ext3/ext4 only:** No LUKS, LVM, `fscrypt`, `inline_data`, or `casefold` yet; dirty Linux journals are not replayed in memory (volume remains untouched and read-only safe).
+- **Manual WinFsp + CLI:** Requires installing WinFsp separately; mounts do not persist across reboots until `start` is run again.
+- **Unsigned binary:** `winet4-x64.exe` is currently unsigned and may prompt Windows SmartScreen (*More info → Run anyway*) on first run.
+
 ## License
 MIT (see [LICENSE](LICENSE)). Uses [WinFsp](https://winfsp.dev/) at runtime.
