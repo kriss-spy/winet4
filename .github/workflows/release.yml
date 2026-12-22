@@ -127,6 +127,7 @@ jobs:
           PY
 
           gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
             --title "winet4 $TAG" \
             --notes-file release-notes.md \
             $PRERELEASE_FLAG
