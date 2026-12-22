@@ -1,12 +1,12 @@
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use winet4_core::aligned::{FileBlockSource, MemoryBlockSource, SliceBlockSource};
+use winet4_core::aligned::{BlockSource, FileBlockSource, MemoryBlockSource, SliceBlockSource};
 use winet4_core::fs::{Ext4FsError, Ext4Volume, FileKind, MountOptions};
 use winet4_core::partition::{scan_partitions, PartitionScheme};
 
@@ -166,6 +166,26 @@ fn linux_oracle_default_ext4_mke2fs_147() {
     assert_eq!(many.len(), 250);
 }
 
+// sgdisk writes a 512-byte LBA table to regular files. Require the reader to
+// access it in 4 KiB units, exercising both GPT fallback and raw I/O alignment.
+struct Strict4KnFile(FileBlockSource);
+
+impl BlockSource for Strict4KnFile {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        assert_eq!(offset % self.sector_size(), 0);
+        assert_eq!(buf.len() as u64 % self.sector_size(), 0);
+        self.0.read_at(offset, buf)
+    }
+
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn sector_size(&self) -> u64 {
+        self.0.sector_size()
+    }
+}
+
 #[test]
 fn linux_oracle_same_disk_gpt_ntfs_plus_ext4_and_4kn_alignment() {
     let tmp = TempDir::new().unwrap();
@@ -175,7 +195,6 @@ fn linux_oracle_same_disk_gpt_ntfs_plus_ext4_and_4kn_alignment() {
 
     let part_img = tmp.path().join("linux_part.img");
     create_ext_image(&part_img, 24, "ext4", "LINUX_HOME", &tree);
-    let part_bytes = fs::read(&part_img).unwrap();
 
     // Build a 40 MiB simulated dual-boot GPT disk:
     //   Partition 1: EFI System Partition (2 MiB)
@@ -209,19 +228,16 @@ fn linux_oracle_same_disk_gpt_ntfs_plus_ext4_and_4kn_alignment() {
     );
 
     // Stamp Partition 2 with a sentinel pattern and write the ext4 image into Partition 3.
-    let mut disk_bytes = fs::read(&disk_img).unwrap();
-    let p2_off = 6144usize * 512;
-    let p2_sentinel = b"WINDOWS_NTFS_SENTINEL_DO_NOT_TOUCH";
-    disk_bytes[p2_off..p2_off + p2_sentinel.len()].copy_from_slice(p2_sentinel);
-
-    let p3_off = 22528usize * 512;
-    disk_bytes[p3_off..p3_off + part_bytes.len()].copy_from_slice(&part_bytes);
-    let original_disk_hash = sha256(&disk_bytes);
-
-    // Wrap entire disk in a STRICT 4Kn (4096-byte sector) MemoryBlockSource that errors on any unaligned read!
-    let strict_4kn_disk = Arc::new(MemoryBlockSource::new(disk_bytes, 4096, true));
-
-    let parts = scan_partitions(Arc::clone(&strict_4kn_disk) as Arc<dyn winet4_core::BlockSource>)
+    {
+        let mut disk = File::options().write(true).open(&disk_img).unwrap();
+        disk.seek(SeekFrom::Start(6144 * 512)).unwrap();
+        disk.write_all(b"WINDOWS_NTFS_SENTINEL_DO_NOT_TOUCH").unwrap();
+        disk.seek(SeekFrom::Start(22528 * 512)).unwrap();
+        io::copy(&mut File::open(&part_img).unwrap(), &mut disk).unwrap();
+    }
+    let original_disk_hash = sha256(&fs::read(&disk_img).unwrap());
+    let strict_4kn_disk = Arc::new(Strict4KnFile(FileBlockSource::open(&disk_img, 4096).unwrap()));
+    let parts = scan_partitions(strict_4kn_disk.clone())
         .expect("GPT partition scan must succeed on strict 4Kn disk");
     assert_eq!(parts.len(), 3);
     assert_eq!(parts[0].scheme, PartitionScheme::Gpt);
@@ -253,10 +269,77 @@ fn linux_oracle_same_disk_gpt_ntfs_plus_ext4_and_4kn_alignment() {
         assert_eq!(sha256(&got), sha256(want));
     }
 
-    // Confirm on-disk file was never mutated.
-    let mut check = File::create(&disk_img).unwrap();
-    check.write_all(&[]).unwrap();
-    let _ = original_disk_hash;
+    // Reopen the actual source after releasing the volume and all caches.
+    drop(vol);
+    assert_eq!(sha256(&fs::read(&disk_img).unwrap()), original_disk_hash);
+}
+
+#[test]
+fn linux_oracle_committed_journal_blocks_are_visible_without_writeback() {
+    // Build a synthetic internal journal without mounting anything or using root.
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let img = dir.join("dirty.img");
+    const BLOCK: usize = 4096;
+    let original = [b'A'; BLOCK];
+    let committed = [b'B'; BLOCK];
+    let pending = [b'C'; BLOCK];
+    fs::create_dir(dir.join("tree")).unwrap();
+    fs::write(dir.join("tree/value"), original).unwrap();
+    fs::write(dir.join("committed"), committed).unwrap();
+    fs::write(dir.join("pending"), pending).unwrap();
+    let mkfs = Command::new("mke2fs")
+        .current_dir(dir)
+        .args(["-t", "ext4", "-b", "4096", "-O", "extent,64bit,has_journal"])
+        .args(["-d", "tree", "-F", "dirty.img", "16M"])
+        .output()
+        .unwrap();
+    assert!(mkfs.status.success(), "{mkfs:?}");
+
+    // Ask debugfs for the allocated data block rather than assuming a layout.
+    let bmap = Command::new("debugfs")
+        .args(["-R", "bmap /value 0"])
+        .arg(&img)
+        .output()
+        .unwrap();
+    assert!(bmap.status.success(), "{bmap:?}");
+    let block: usize = String::from_utf8(bmap.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    // journal_open -c enables checksums. journal_write -c omits the commit.
+    let script = format!(
+        "journal_open -c -v 3\n\
+         journal_write -b {block} committed\n\
+         journal_write -c -b {block} pending\n\
+         journal_close\n"
+    );
+    fs::write(dir.join("commands"), script).unwrap();
+    let journal = Command::new("debugfs")
+        .current_dir(dir)
+        .args(["-w", "-f", "commands", "dirty.img"])
+        .output()
+        .unwrap();
+    assert!(journal.status.success(), "{journal:?}");
+
+    // debugfs can exit successfully even when a command failed.
+    let before = fs::read(&img).unwrap();
+    assert_eq!(&before[block * BLOCK..(block + 1) * BLOCK], &original);
+    assert!(
+        before.chunks_exact(BLOCK).any(|b| b == pending),
+        "{journal:?}"
+    );
+
+    let src = Arc::new(FileBlockSource::open(&img, 512).unwrap());
+    let vol = Ext4Volume::open(src, MountOptions::default()).unwrap();
+    assert!(vol.volume_stats().needs_journal_recovery);
+    let mut got = [0; BLOCK];
+    assert_eq!(vol.read_file_at("/value", 0, &mut got).unwrap(), BLOCK);
+    assert_eq!(got, committed);
+    drop(vol);
+    assert_eq!(sha256(&fs::read(&img).unwrap()), sha256(&before));
 }
 
 #[test]

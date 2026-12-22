@@ -442,19 +442,81 @@ static FSP_FILE_SYSTEM_INTERFACE g_winet4_interface = {
     .GetDirInfoByName = cb_get_dir_info_by_name,
 };
 
+/* Use the same protected DACL for every file and directory. Linux mode bits
+ * do not map to Windows identities. Never fall back to a public descriptor. */
+static NTSTATUS init_mount_security(Winet4HostState *host) {
+    union {
+        TOKEN_USER token_user;
+        BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    } user;
+    HANDLE token;
+    DWORD size;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return FspNtStatusFromWin32(GetLastError());
+    }
+    if (!GetTokenInformation(token, TokenUser, &user, sizeof(user), &size)) {
+        DWORD error = GetLastError();
+        CloseHandle(token);
+        return FspNtStatusFromWin32(error);
+    }
+    CloseHandle(token);
+    PSID sid = user.token_user.User.Sid;
+
+    PCWSTR account = (PCWSTR)host->cfg.service_account_utf16;
+    if (account) {
+        /* Only the LocalSystem service can use the account supplied by
+         * WinFsp.Launcher. A console user cannot override their own SID. */
+        if (!IsWellKnownSid(sid, WinLocalSystemSid)) {
+            return STATUS_ACCESS_DENIED;
+        }
+        WCHAR domain[256];
+        DWORD domain_size = _countof(domain);
+        SID_NAME_USE type;
+        PCWSTR separator = wcschr(account, L'\\');
+        if (!separator || separator == account || !separator[1]) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        sid = user.bytes;
+        size = sizeof(user.bytes);
+        if (!LookupAccountNameW(NULL, account, sid, &size, domain, &domain_size, &type)) {
+            return FspNtStatusFromWin32(GetLastError());
+        }
+        if (type != SidTypeUser && !IsWellKnownSid(sid, WinLocalSystemSid)) {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+
+    /* Only interpolate the OS-generated SID, never the input account name. */
+    PWSTR sid_string;
+    if (!ConvertSidToStringSidW(sid, &sid_string)) {
+        return FspNtStatusFromWin32(GetLastError());
+    }
+    WCHAR sddl[256];
+    int length = _snwprintf_s(sddl, _countof(sddl), _TRUNCATE,
+        L"O:SYG:SYD:P(A;;FRFX;;;SY)(A;;FRFX;;;%ls)", sid_string);
+    LocalFree(sid_string);
+    if (length < 0) {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl,
+            SDDL_REVISION_1,
+            &host->ro_sd,
+            &host->ro_sd_size)) {
+        return FspNtStatusFromWin32(GetLastError());
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS init_host_and_start(Winet4HostState *host) {
     NTSTATUS st = FspLoad(NULL);
     if (!NT_SUCCESS(st)) {
         return st;
     }
 
-    /* World-readable, Builtin Administrators owned, strictly read + execute security descriptor. */
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"O:BAG:BAD:P(A;;FRFX;;;WD)",
-            SDDL_REVISION_1,
-            &host->ro_sd,
-            &host->ro_sd_size)) {
-        return FspNtStatusFromWin32(GetLastError());
+    st = init_mount_security(host);
+    if (!NT_SUCCESS(st)) {
+        return st;
     }
 
     FSP_FSCTL_VOLUME_PARAMS vp;

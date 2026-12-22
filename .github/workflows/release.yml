@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test-linux:
@@ -19,6 +19,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y e2fsprogs gdisk
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace --locked
+      - run: bash scripts/test-demo.sh
 
   build-windows:
     name: Build Windows x64 (WinFsp)
@@ -48,8 +49,19 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo test -p winet4-core --lib --locked
+          cargo test --workspace --lib --bins --locked
+          if ($LASTEXITCODE) { throw "Windows tests failed" }
           cargo build --release --bin winet4 --locked
+          if ($LASTEXITCODE) { throw "Windows build failed" }
+
+      - name: Mount demo on a shared GPT virtual disk and verify read-only access
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          "Commit $env:GITHUB_SHA" | Set-Content windows-tests.txt
+          ./scripts/win-build-and-test.ps1 -Executable target/release/winet4.exe *>&1 |
+            Tee-Object -FilePath windows-tests.txt -Append
+          Get-Content windows-tests.txt | Add-Content $env:GITHUB_STEP_SUMMARY
 
       - name: Package release artifacts
         shell: pwsh
@@ -57,7 +69,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
           Copy-Item target/release/winet4.exe dist/winet4-x64.exe
-          Copy-Item target/release/winet4.exe dist/pkg/winet4.exe
+          Copy-Item demo/demo.img, windows-tests.txt dist/
+          Copy-Item dist/winet4-x64.exe, dist/demo.img, dist/windows-tests.txt dist/pkg/
+          Copy-Item -Recurse docs dist/pkg/
           Copy-Item README.md dist/pkg/README.md
           Copy-Item LICENSE dist/pkg/LICENSE
           Compress-Archive -Path dist/pkg/* -DestinationPath dist/winet4-windows-x64.zip -Force
@@ -79,9 +93,12 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [test-linux, build-windows]
+    permissions:
+      contents: write
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: winet4-windows-x64
@@ -96,39 +113,8 @@ jobs:
           if [[ "$TAG" == *-* ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
-          python3 - <<'PY'
-          notes = """## winet4 (Read-Only Native Windows ext2/ext3/ext4 Driver)
-
-          Mount Linux `ext4` partitions on the **same physical disk as Windows 10/11** as normal File Explorer drive letters — **no WSL2, no Test Signing, Secure Boot stays ON, 100% read-only**.
-
-          ### Quick Start (Windows 10 / 11)
-          1. Install **[WinFsp](https://winfsp.dev/rel/)** (Core component is enough).
-          2. Download `winet4-x64.exe` (or `winet4-windows-x64.zip`) below.
-          3. Open **PowerShell as Administrator** (or prefix commands with `sudo`) in that folder:
-          ```powershell
-          # Find your Linux partition (e.g. disk0p1 or disk1p4)
-          .\\winet4-x64.exe list
-
-          # Mount it read-only as L: (visible in normal File Explorer)
-          .\\winet4-x64.exe start disk0p1 L:
-          ```
-          4. Unmount when done:
-          ```powershell
-          .\\winet4-x64.exe stop
-          ```
-
-          ### Limitations (Beta)
-          - **Read-only only** (writes/deletes rejected by design to protect dual-boot partitions).
-          - **Plain ext2/ext3/ext4 only** (no LUKS, LVM, `fscrypt`, `inline_data`, or `casefold`; dirty journals are not replayed in memory).
-          - **Not persistent across reboots** (re-run `start` after rebooting).
-          - **Unsigned `.exe`:** May show a Windows SmartScreen "More info -> Run anyway" prompt on first run. Checksums are in `SHA256SUMS.txt`.
-          """
-          import textwrap, pathlib
-          pathlib.Path("release-notes.md").write_text(textwrap.dedent(notes), encoding="utf-8")
-          PY
-
           gh release create "$TAG" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "winet4 $TAG" \
-            --notes-file release-notes.md \
+            --notes-file docs/release-notes.md \
             $PRERELEASE_FLAG

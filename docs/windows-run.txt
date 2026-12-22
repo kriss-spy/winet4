@@ -1,0 +1,18 @@
+Windows 10.0.20348.0, WinFsp 2.2.26323.ada6de1
+Executable SHA256 A44DA02BE3C44B5169C6C88814198862FDD0075A67A204682D9256FE45BE9F31
+PASS demo image ls and cat
+PASS GPT discovery with sibling NTFS
+Mounted 'disk2p2' read-only at L: (instance 'test-4c70a1e0-2b62-425c-a780-f336e0fb4955').
+PASS ext4 volume label and FILE_READ_ONLY_VOLUME
+PASS L:\ ACL allows only the caller and SYSTEM
+PASS L:\hello.txt ACL allows only the caller and SYSTEM
+PASS file reads, symlink, mixed case and 250 directory entries
+PASS create rejected (Win32 5)
+PASS overwrite rejected (Win32 5)
+PASS rename rejected (Win32 5)
+PASS delete rejected (Win32 5)
+PASS sibling NTFS sentinel
+PASS second local account read failed with ERROR_ACCESS_DENIED
+Stopped mount instance 'test-4c70a1e0-2b62-425c-a780-f336e0fb4955'.
+Removed winet4 from WinFsp.Launcher.
+PASS unmount and unchanged ext4 SHA256 11365B281C7E79B76102DCEADAF5ADE0333C51256140A9ED56DF44FF5B9CE9D1

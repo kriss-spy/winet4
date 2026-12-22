@@ -148,6 +148,11 @@ const _: fn() = || {
 
 impl Ext4Volume {
     /// Open an ext2/ext3/ext4 volume strictly read-only from any [`BlockSource`].
+    ///
+    /// When an internal journal needs recovery, `ext4-view` can redirect reads
+    /// to committed journal blocks in memory. Unsupported journal formats can
+    /// prevent opening. No recovery is written back, so [`Self::superblock`]
+    /// still reports the on-disk recovery flag.
     pub fn open(source: Arc<dyn BlockSource>, options: MountOptions) -> Result<Self, Ext4FsError> {
         let reader = AlignedBlockReader::new(source);
         let sb = Ext4SuperblockInfo::probe(&reader)?.ok_or_else(|| {

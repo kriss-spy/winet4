@@ -109,6 +109,7 @@ struct Winet4Callbacks {
 struct Winet4MountConfig {
     mount_point_utf16: *const u16,
     volume_prefix_utf16: *const u16,
+    service_account_utf16: *const u16,
     sector_size: u32,
     block_size: u32,
     volume_serial: u32,
@@ -488,16 +489,18 @@ pub fn run_winfsp_mount(
     mount_point: &str,
     sector_size: u64,
     case_insensitive: bool,
-    service_mode: bool,
+    service_account: Option<&str>,
     debug_log: bool,
 ) -> Result<()> {
     let stats = volume.volume_stats();
     let mount_wide = to_wide_z(mount_point);
     let svc_name_wide = to_wide_z("winet4");
+    let account_wide = service_account.map(to_wide_z);
 
     let cfg = Winet4MountConfig {
         mount_point_utf16: mount_wide.as_ptr(),
         volume_prefix_utf16: std::ptr::null(),
+        service_account_utf16: account_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
         sector_size: sector_size.clamp(512, 4096) as u32,
         block_size: stats.block_size.clamp(512, 65536) as u32,
         volume_serial: uuid_to_serial(&stats.uuid),
@@ -521,7 +524,7 @@ pub fn run_winfsp_mount(
     };
 
     let status = unsafe {
-        if service_mode {
+        if service_account.is_some() {
             winet4_winfsp_run_service(svc_name_wide.as_ptr(), &cfg, &cbs)
         } else {
             winet4_winfsp_run_console(&cfg, &cbs)
@@ -616,7 +619,7 @@ pub fn install_winfsp_service(exe_path: &Path) -> Result<()> {
 
     let outcome = (|| -> Result<()> {
         set_sz("Executable", &exe_str)?;
-        set_sz("CommandLine", "mount --service %1 %2")?;
+        set_sz("CommandLine", crate::LAUNCHER_COMMAND)?;
         set_sz("Security", "D:P(A;;RPWPLC;;;BA)(A;;RPWPLC;;;SY)")?;
         set_dword("JobControl", 1)?;
         Ok(())

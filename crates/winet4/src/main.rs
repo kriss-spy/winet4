@@ -15,6 +15,15 @@ use winet4_core::{
     scan_partitions, BlockSource, Ext4Volume, FileBlockSource, FileKind, SliceBlockSource,
 };
 
+#[cfg(windows)]
+const MOUNT_PERMISSIONS: &str = "The mounting Windows account and SYSTEM can read all files. \
+    Linux permissions are not enforced.";
+
+// WinFsp quotes each replacement and derives %U from its authenticated
+// client token. The service's own token is SYSTEM.
+#[cfg(any(windows, test))]
+const LAUNCHER_COMMAND: &str = "mount --service-account %U -- %1 %2";
+
 #[derive(Parser)]
 #[command(
     name = "winet4",
@@ -70,9 +79,9 @@ enum Commands {
         /// Use case-sensitive lookups instead of Windows-friendly case-insensitive fallback
         #[arg(long)]
         case_sensitive: bool,
-        /// Run in WinFsp.Launcher service mode (used internally by WinFsp.Launcher)
+        /// Account supplied by WinFsp.Launcher for a background mount
         #[arg(long, hide = true)]
-        service: bool,
+        service_account: Option<String>,
         /// Enable verbose WinFsp debug logging to stderr
         #[arg(long)]
         debug: bool,
@@ -257,7 +266,12 @@ fn cmd_info(source: &str, part: Option<u32>) -> Result<()> {
     println!("Block size:     {} bytes", sb.block_size);
     println!("Total size:     {} ({} bytes)", format_bytes(sb.total_bytes), sb.total_bytes);
     println!("Free space:     {} ({} bytes)", format_bytes(sb.free_bytes), sb.free_bytes);
-    println!("Dirty journal:  {}", if sb.needs_journal_recovery { "yes (read-only safe; disk untouched)" } else { "no" });
+    let journal = if sb.needs_journal_recovery {
+        "yes (journal overlay in memory, no disk repair)"
+    } else {
+        "no"
+    };
+    println!("Dirty journal:  {journal}");
     println!("Features:       {}", sb.feature_names().join(", "));
     Ok(())
 }
@@ -310,7 +324,7 @@ fn main() -> Result<()> {
             mountpoint,
             part,
             case_sensitive,
-            service,
+            service_account,
             debug,
         } => {
             #[cfg(windows)]
@@ -327,24 +341,25 @@ fn main() -> Result<()> {
                 } else {
                     mountpoint
                 };
-                if !service {
+                if service_account.is_none() {
                     eprintln!(
                         "winet4: mounting {} read-only at {} (Ctrl+C to unmount)...",
                         desc, mp
                     );
+                    eprintln!("{MOUNT_PERMISSIONS}");
                 }
                 winfsp_host::run_winfsp_mount(
                     vol,
                     &mp,
                     sector_size,
                     !case_sensitive,
-                    service,
+                    service_account.as_deref(),
                     debug,
                 )
             }
             #[cfg(not(windows))]
             {
-                let _ = (source, mountpoint, part, case_sensitive, service, debug);
+                let _ = (source, mountpoint, part, case_sensitive, service_account, debug);
                 bail!("The 'mount' subcommand uses WinFsp and runs on Windows only. Use 'list', 'info', 'ls', or 'cat' on Linux.");
             }
         }
@@ -355,6 +370,7 @@ fn main() -> Result<()> {
         } => {
             #[cfg(windows)]
             {
+                eprintln!("{MOUNT_PERMISSIONS}");
                 let mp = winfsp_host::start_via_launcher(&name, &source, &mountpoint)?;
                 println!(
                     "Mounted '{}' read-only at {} (instance '{}').",
@@ -427,5 +443,36 @@ fn main() -> Result<()> {
                 bail!("uninstall-service is only supported on Windows.");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_separates_the_windows_account_from_mount_arguments() {
+        let user = r"WORKSTATION\Example User";
+        let image = r"C:\Test Files\demo.img";
+        let args = LAUNCHER_COMMAND.split_whitespace().map(|arg| match arg {
+            "%U" => user,
+            "%1" => image,
+            "%2" => "L:",
+            other => other,
+        });
+        let cli = Cli::try_parse_from(std::iter::once("winet4").chain(args)).unwrap();
+        let Commands::Mount {
+            service_account,
+            source,
+            mountpoint,
+            ..
+        } = cli.command else {
+            panic!("Expected a service mount");
+        };
+        assert_eq!(service_account.as_deref(), Some(user));
+        assert_eq!(source, image);
+        assert_eq!(mountpoint, "L:");
+        // Stale registrations must fail rather than assume a caller identity.
+        assert!(Cli::try_parse_from(["winet4", "mount", "--service", image, "L:"]).is_err());
     }
 }

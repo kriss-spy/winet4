@@ -93,6 +93,7 @@ typedef struct Winet4Callbacks {
 typedef struct Winet4MountConfig {
     const uint16_t *mount_point_utf16; /* e.g. L"L:" or L"C:\\mnt\\linux" */
     const uint16_t *volume_prefix_utf16; /* NULL for local drive */
+    const uint16_t *service_account_utf16; /* WinFsp %U, NULL for foreground */
     uint32_t sector_size;
     uint32_t block_size;
     uint32_t volume_serial;
